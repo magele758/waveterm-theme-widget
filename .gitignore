@@ -1,0 +1,6 @@
+# Binary
+fallout-theme
+*.exe
+
+# OS files
+.DS_Store

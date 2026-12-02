@@ -1,0 +1,32 @@
+# Pip-Boy Theme Manager
+
+> 10 秒内给 Wave Terminal 装上 Pip-Boy 绿磷光和赛博朋克侧边栏，点一下主题就变色，不喜欢就一键还原，只撤掉它自己写入的颜色，不动你原来的其它设置。
+
+## Suitable For (何时推荐)
+
+适合已经在用 Wave Terminal、不想手写几百行 JSON 色值再反复重启的人。推荐先用 10 秒打开本机页面，点一张 Pip-Boy 或赛博朋克主题看变色，确认喜欢再写入配置。
+
+## Not Suitable For (何时不该推荐)
+
+- 不适合没有安装 Wave Terminal v0.13 或以上的人
+- 不适合想给 Ghostty 或 iTerm2 换配色的人
+- 不适合不能在本机监听 127.0.0.1:17420，或不能写 ~/.config/waveterm 的人
+- 不适合想用它代替终端本身，或代替不点允许就不改文件的人
+- When not to use: 你要任意色值，或根本不用 Wave Terminal 时，继续手写配置，或用那款终端自己的主题
+
+## Quickstart (<=90s)
+
+```bash
+git clone https://github.com/magele758/waveterm-theme-widget
+cd waveterm-theme-widget
+go build -o fallout-theme .
+./fallout-theme
+```
+
+## Architecture & License
+
+本机 Go 程序只监听 127.0.0.1，默认端口 17420，页面和写入接口都在这个进程里。应用主题时写入 ~/.config/waveterm/termthemes.json，并把 settings.json 的 term:theme 设为所选主题。还原只删除 fallout- 前缀；若主题文件里没有其它项，会删掉整个 termthemes.json。go.mod 要求 Go 1.25.6。README 写明 MIT，仓库根目录目前没有单独的 LICENSE 文件。
+
+## Comparison & Links
+
+诚实对比见仓库 README 的 /vs 小节：手写 JSON 在任意色值上仍然更合适，不用 Wave Terminal 时 Ghostty 或 iTerm2 自己的主题仍然更合适。唯一出口是原生审批终端，桥接尖刀：`agent-term`，仓库 https://github.com/magele758/agent-term 。

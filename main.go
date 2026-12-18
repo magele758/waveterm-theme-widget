@@ -2,11 +2,11 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -15,89 +15,34 @@ const defaultPort = 17420
 
 func main() {
 	port := defaultPort
-	// Allow custom port via env or arg
 	if len(os.Args) >= 2 {
 		if p, err := strconv.Atoi(os.Args[1]); err == nil {
 			port = p
 		}
 	}
 
+	host := "127.0.0.1"
+	if h := strings.TrimSpace(os.Getenv("FALLOUT_LISTEN_HOST")); h != "" {
+		host = h
+	}
+	addr, err := buildListenAddr(host, port)
+	if err != nil {
+		log.Fatalf("listen address rejected: %v", err)
+	}
+
+	tok, err := loadOrCreateToken()
+	if err != nil {
+		log.Fatalf("token init: %v", err)
+	}
+	serverToken = tok
+
 	mux := http.NewServeMux()
+	mux.HandleFunc("/", handleIndex)
+	mux.HandleFunc("/api/status", handleStatus)
+	mux.HandleFunc("/api/apply", handleApply)
+	mux.HandleFunc("/api/restore", handleRestore)
 
-	// Serve the main page
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Write([]byte(indexHTML))
-	})
-
-	// API: get current state
-	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		currentTheme := getCurrentThemeName()
-		presetList := make([]map[string]any, len(falloutPresets))
-		for i, p := range falloutPresets {
-			presetList[i] = map[string]any{
-				"name":        p.Name,
-				"description": p.Description,
-				"icon":        p.Icon,
-				"primary":     p.Primary,
-				"dim":         p.Dim,
-				"bright":      p.Bright,
-				"background":  p.Background,
-				"key":         getThemeKeyName(p),
-			}
-		}
-		json.NewEncoder(w).Encode(map[string]any{
-			"currentTheme": currentTheme,
-			"presets":       presetList,
-		})
-	})
-
-	// API: apply theme
-	mux.HandleFunc("/api/apply", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "POST" {
-			http.Error(w, "POST only", 405)
-			return
-		}
-		var req struct {
-			Index int `json:"index"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), 400)
-			return
-		}
-		if req.Index < 0 || req.Index >= len(falloutPresets) {
-			http.Error(w, "invalid index", 400)
-			return
-		}
-		preset := falloutPresets[req.Index]
-		if err := installTheme(preset); err != nil {
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"ok": true, "theme": preset.Name})
-	})
-
-	// API: restore default (remove fallout theme)
-	mux.HandleFunc("/api/restore", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "POST" {
-			http.Error(w, "POST only", 405)
-			return
-		}
-		if err := restoreDefault(); err != nil {
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"ok": true})
-	})
-
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	url := fmt.Sprintf("http://%s", addr)
-
 	fmt.Printf("☢ Pip-Boy Theme Manager running at %s\n", url)
 	fmt.Println("Click the ☢ widget icon in WaveTerm sidebar to open.")
 	fmt.Println("Press Ctrl+C to stop.")
@@ -107,44 +52,160 @@ func main() {
 	}
 }
 
+func handleIndex(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	page := strings.ReplaceAll(indexHTML, "___FALLOUT_TOKEN___", serverToken)
+	_, _ = w.Write([]byte(page))
+}
+
+func handleStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	currentTheme, err := getCurrentThemeName()
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	presetList := make([]map[string]any, len(falloutPresets))
+	for i, p := range falloutPresets {
+		presetList[i] = map[string]any{
+			"name":        p.Name,
+			"description": p.Description,
+			"icon":        p.Icon,
+			"primary":     p.Primary,
+			"dim":         p.Dim,
+			"bright":      p.Bright,
+			"background":  p.Background,
+			"key":         getThemeKeyName(p),
+		}
+	}
+	writeOK(w, map[string]any{
+		"currentTheme": currentTheme,
+		"presets":      presetList,
+	})
+}
+
+func handleApply(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	if !tokenAuthorized(r) {
+		writeUnauthorized(w)
+		return
+	}
+	var req struct {
+		Index int `json:"index"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeAPIStatus(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.Index < 0 || req.Index >= len(falloutPresets) {
+		writeAPIStatus(w, http.StatusBadRequest, "invalid index")
+		return
+	}
+	preset := falloutPresets[req.Index]
+	if err := installTheme(preset); err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	writeOK(w, map[string]any{"ok": true, "theme": preset.Name})
+}
+
+func handleRestore(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	if !tokenAuthorized(r) {
+		writeUnauthorized(w)
+		return
+	}
+	if err := restoreDefault(); err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	writeOK(w, map[string]any{"ok": true})
+}
+
+func writeOK(w http.ResponseWriter, payload map[string]any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeAPIStatus(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	body := map[string]any{"ok": false, "error": msg}
+	if status == http.StatusConflict || status == http.StatusInternalServerError {
+		body["unchanged"] = true
+	}
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+func writeAPIError(w http.ResponseWriter, err error) {
+	status := http.StatusInternalServerError
+	if errors.Is(err, errInvalidConfig) {
+		status = http.StatusConflict
+	}
+	writeAPIStatus(w, status, err.Error())
+}
+
+func writeUnauthorized(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusUnauthorized)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":    false,
+		"error": "missing or invalid X-Fallout-Token",
+	})
+}
+
 func restoreDefault() error {
-	// 1. Only remove term:theme if it's a fallout theme we set
-	settings := readSettings()
-	if settings != nil {
+	return withConfigLock(func() error {
+		settings, err := readSettings()
+		if err != nil {
+			return err
+		}
+		themes, err := readTermThemes()
+		if err != nil {
+			return err
+		}
+
+		settingsChanged := false
 		if v, ok := settings["term:theme"]; ok {
 			if s, ok := v.(string); ok && strings.HasPrefix(s, "fallout-") {
 				delete(settings, "term:theme")
-				if err := writeSettings(settings); err != nil {
-					return err
-				}
+				settingsChanged = true
 			}
 		}
-	}
 
-	// 2. Clean up termthemes.json — remove all fallout-* entries
-	themes := readTermThemes()
-	if themes != nil {
-		changed := false
+		themesChanged := false
 		for key := range themes {
 			if strings.HasPrefix(key, "fallout-") {
 				delete(themes, key)
-				changed = true
+				themesChanged = true
 			}
 		}
-		if changed {
-			if len(themes) == 0 {
-				// File is empty, just delete it
-				configDir := getWaveConfigDir()
-				if configDir != "" {
-					os.Remove(filepath.Join(configDir, "termthemes.json"))
-				}
-			} else {
-				return writeTermThemes(themes)
-			}
-		}
-	}
 
-	return nil
+		if settingsChanged {
+			if err := writeSettings(settings); err != nil {
+				return err
+			}
+		}
+		if themesChanged {
+			path, err := configPath("termthemes.json")
+			if err != nil {
+				return err
+			}
+			if len(themes) == 0 {
+				return removeConfigFile(path)
+			}
+			return writeTermThemes(themes)
+		}
+		return nil
+	})
 }
 
 // Embed the HTML as a Go string constant
@@ -610,6 +671,7 @@ const VAULT_BOYS = [
 let presets = [];
 let selectedIndex = 0;
 let currentThemeKey = '';
+const FALLOUT_TOKEN = "___FALLOUT_TOKEN___";
 
 async function loadStatus() {
   const res = await fetch('/api/status');
@@ -692,21 +754,21 @@ async function applyTheme() {
   try {
     const res = await fetch('/api/apply', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-Fallout-Token': FALLOUT_TOKEN },
       body: JSON.stringify({ index: selectedIndex })
     });
     const data = await res.json();
-    if (data.ok) {
+    if (res.ok && data.ok) {
       showToast('☢ THEME APPLIED: ' + presets[selectedIndex].name.toUpperCase() + ' — Open new tab to see changes', 'success');
       currentThemeKey = presets[selectedIndex].key;
       document.getElementById('activeTheme').textContent = currentThemeKey.toUpperCase();
       renderThemeList();
       selectPreset(selectedIndex);
     } else {
-      showToast('ERROR: ' + data.error, 'error');
+      showToast('未改动：' + (data.error || res.status), 'error');
     }
   } catch (e) {
-    showToast('ERROR: ' + e.message, 'error');
+    showToast('未改动：' + e.message, 'error');
   }
 
   btn.textContent = '☢ APPLY THEME';
@@ -720,19 +782,20 @@ async function restoreDefault() {
 
   try {
     const res = await fetch('/api/restore', {
-      method: 'POST'
+      method: 'POST',
+      headers: { 'X-Fallout-Token': FALLOUT_TOKEN }
     });
     const data = await res.json();
-    if (data.ok) {
+    if (res.ok && data.ok) {
       showToast('RESTORED DEFAULT THEME — Open new tab to see changes', 'success');
       currentThemeKey = '';
       document.getElementById('activeTheme').textContent = '(DEFAULT)';
       renderThemeList();
     } else {
-      showToast('ERROR: ' + data.error, 'error');
+      showToast('未改动：' + (data.error || res.status), 'error');
     }
   } catch (e) {
-    showToast('ERROR: ' + e.message, 'error');
+    showToast('未改动：' + e.message, 'error');
   }
 
   btn.textContent = 'RESTORE';
@@ -750,6 +813,3 @@ loadStatus();
 </script>
 </body>
 </html>` + "\n"
-
-// keep strconv import used
-var _ = strconv.Itoa

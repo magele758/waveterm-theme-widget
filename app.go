@@ -1,11 +1,7 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
-	"log"
-	"os"
-	"path/filepath"
 	"strings"
 )
 
@@ -311,90 +307,17 @@ var falloutPresets = []FalloutPreset{
 	},
 }
 
-// ============================================================
-// WaveTerm config read/write
-// ============================================================
-
-func getWaveConfigDir() string {
-	home, err := os.UserHomeDir()
+func getCurrentThemeName() (string, error) {
+	settings, err := readSettings()
 	if err != nil {
-		log.Printf("Error getting home dir: %v", err)
-		return ""
-	}
-	return filepath.Join(home, ".config", "waveterm")
-}
-
-func readTermThemes() map[string]map[string]string {
-	configDir := getWaveConfigDir()
-	if configDir == "" {
-		return nil
-	}
-	filePath := filepath.Join(configDir, "termthemes.json")
-	data, err := os.ReadFile(filePath)
-	if err != nil {
-		return make(map[string]map[string]string)
-	}
-	var themes map[string]map[string]string
-	if err := json.Unmarshal(data, &themes); err != nil {
-		return make(map[string]map[string]string)
-	}
-	return themes
-}
-
-func writeTermThemes(themes map[string]map[string]string) error {
-	configDir := getWaveConfigDir()
-	if configDir == "" {
-		return fmt.Errorf("cannot find wave config directory")
-	}
-	if err := os.MkdirAll(configDir, 0755); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(themes, "", "    ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(configDir, "termthemes.json"), data, 0644)
-}
-
-func readSettings() map[string]any {
-	configDir := getWaveConfigDir()
-	if configDir == "" {
-		return nil
-	}
-	data, err := os.ReadFile(filepath.Join(configDir, "settings.json"))
-	if err != nil {
-		return make(map[string]any)
-	}
-	var settings map[string]any
-	if err := json.Unmarshal(data, &settings); err != nil {
-		return make(map[string]any)
-	}
-	return settings
-}
-
-func writeSettings(settings map[string]any) error {
-	configDir := getWaveConfigDir()
-	if configDir == "" {
-		return fmt.Errorf("cannot find wave config directory")
-	}
-	data, err := json.MarshalIndent(settings, "", "    ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(configDir, "settings.json"), data, 0644)
-}
-
-func getCurrentThemeName() string {
-	settings := readSettings()
-	if settings == nil {
-		return ""
+		return "", err
 	}
 	if v, ok := settings["term:theme"]; ok {
 		if s, ok := v.(string); ok {
-			return s
+			return s, nil
 		}
 	}
-	return ""
+	return "", nil
 }
 
 func getThemeKeyName(preset FalloutPreset) string {
@@ -404,27 +327,32 @@ func getThemeKeyName(preset FalloutPreset) string {
 }
 
 func installTheme(preset FalloutPreset) error {
-	themeName := getThemeKeyName(preset)
+	return withConfigLock(func() error {
+		themes, err := readTermThemes()
+		if err != nil {
+			return err
+		}
+		settings, err := readSettings()
+		if err != nil {
+			return err
+		}
+		themeName := getThemeKeyName(preset)
+		themes[themeName] = copyStringMap(preset.TermTheme)
+		settings["term:theme"] = themeName
+		if err := writeTermThemes(themes); err != nil {
+			return fmt.Errorf("failed to write theme: %w", err)
+		}
+		if err := writeSettings(settings); err != nil {
+			return fmt.Errorf("failed to write settings: %w", err)
+		}
+		return nil
+	})
+}
 
-	// Write theme definition to termthemes.json
-	themes := readTermThemes()
-	if themes == nil {
-		themes = make(map[string]map[string]string)
+func copyStringMap(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
 	}
-	themes[themeName] = preset.TermTheme
-	if err := writeTermThemes(themes); err != nil {
-		return fmt.Errorf("failed to write theme: %w", err)
-	}
-
-	// Apply theme in settings.json
-	settings := readSettings()
-	if settings == nil {
-		settings = make(map[string]any)
-	}
-	settings["term:theme"] = themeName
-	if err := writeSettings(settings); err != nil {
-		return fmt.Errorf("failed to write settings: %w", err)
-	}
-
-	return nil
+	return out
 }
